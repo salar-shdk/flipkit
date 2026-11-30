@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Launcher: finds the flipkit package next to this script (repo checkout) or in
+/usr/local/lib/flipkit (installed), then runs the CLI."""
+import os
+import sys
+
+here = os.path.dirname(os.path.realpath(__file__))
+for cand in (os.path.join(here, ".."), "/usr/local/lib/flipkit"):
+    if os.path.isfile(os.path.join(cand, "flipkit", "cli.py")):
+        sys.path.insert(0, os.path.abspath(cand))
+        break
+
+from flipkit.cli import main  # noqa: E402
+
+sys.exit(main())

@@ -1,0 +1,35 @@
+[Unit]
+Description=flipkit guard: block internal keyboard/touchpad in tent, stand and tablet mode
+Documentation=file:///usr/local/share/doc/flipkit/README.md
+After=systemd-udev-settle.service
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/flipkit guard
+# Fail-safe: if the loop hangs, systemd kills it and the kernel drops the grab.
+WatchdogSec=5
+Restart=always
+RestartSec=1
+
+# Runs unprivileged: only needs to read /dev/input/event* (group "input"),
+# the IIO hinge sensor and /proc/acpi/button/lid (both world-readable).
+DynamicUser=yes
+SupplementaryGroups=input
+RuntimeDirectory=flipkit
+# 0755: "state" is world-readable; "control" itself is 0660 group input
+RuntimeDirectoryMode=0755
+DevicePolicy=closed
+DeviceAllow=char-input r
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectKernelTunables=no
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target
