@@ -46,6 +46,7 @@ install)
 installed.
   enable the guard:   sudo systemctl enable --now flipkit-guard
   start the bubble:   add to ~/.config/openbox/autostart:   sleep 1; flipkit bubble &
+  restart the bubble: flipkit bubble --replace &      (after an upgrade)
   check:              flipkit status
   emergency off:      flipkit unlock     or     sudo systemctl disable --now flipkit-guard
 MSG

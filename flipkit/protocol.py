@@ -5,7 +5,7 @@ Each connection sends one command line:
 
   status            -> one JSON state line, then the server closes
   lock | unlock [source]
-                    -> "ok" | "ignored: ..." | "error: ..."
+                    -> "ok" | "ok: partial" | "ignored: ..." | "error: ..."
                        source (e.g. "gui", "cli") is reported back as unlocked_by
   watch             -> the connection stays open; the server sends one JSON
                        state line now and another on every change
@@ -15,7 +15,10 @@ State (also written to /run/flipkit/state, world-readable):
   {
     "posture": "laptop" | "tablet",   # tablet = any folded mode (input may be blocked)
     "mode":    "laptop" | "tent" | "stand" | "tablet",
-    "input":   "locked" | "unlocked", # internal keyboard + touchpad blocked?
+    "input":   "locked" | "partial" | "unlocked",
+                                      # what is really grabbed right now: locked =
+                                      # every internal keyboard/touchpad node
+    "target":  "locked" | "unlocked", # what the guard is trying to achieve
     "override": bool,                 # user released input (GUI, chord, word)
     "unlocked_by": str | null,        # "gui", "cli", "Ctrl+Alt+K+B", "unlock+Enter"
     "angle":   int | null,            # hinge angle in degrees (360+x when wrapped)
@@ -27,6 +30,7 @@ State (also written to /run/flipkit/state, world-readable):
 import json
 import os
 import socket
+import time
 
 RUN_DIR = os.environ.get("FLIPKIT_RUN_DIR", "/run/flipkit")
 STATE_NAME = "state"
@@ -36,7 +40,7 @@ MODES = ("laptop", "tent", "stand", "tablet")
 MODE_TITLES = {"laptop": "Laptop", "tent": "Tent", "stand": "Stand", "tablet": "Tablet"}
 
 # What a client should assume when the guard is unreachable: never "locked".
-UNKNOWN_STATE = {"posture": "laptop", "mode": "laptop", "input": "unlocked",
+UNKNOWN_STATE = {"posture": "laptop", "mode": "laptop", "input": "unlocked", "target": "unlocked",
                  "override": False, "unlocked_by": None, "angle": None,
                  "sensor": False, "dry_run": False, "connected": False}
 
@@ -75,7 +79,20 @@ class Client:
             reply = self._request(f"{cmd} {source}" if source else cmd)
         except OSError as e:
             return False, f"guard not reachable ({e.strerror or e})"
-        return reply == "ok", reply
+        return reply == "ok" or reply.startswith("ok:"), reply
+
+    def read_state_file(self, max_age=2.0):
+        """The state file the guard rewrites on every poll (~200 ms), or None if
+        missing or stale (guard hung / stopped without writing a final state)."""
+        try:
+            with open(self.state_path) as f:
+                st = json.load(f)
+                age = time.time() - os.fstat(f.fileno()).st_mtime
+            if age > max_age and not st.get("stopped"):
+                return None
+            return st
+        except (OSError, ValueError):
+            return None
 
     def status(self):
         """Live state from the socket, else the state file, else UNKNOWN_STATE."""

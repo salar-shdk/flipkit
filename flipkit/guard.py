@@ -239,6 +239,7 @@ class Grabber:
         self.tp_phys = tp_phys
         self.dry_run = dry_run
         self.fds = {}            # path -> (fd, desc)
+        self.expected = set()    # target paths seen on the last grab() pass
         self.kbd_fd = None       # fd of the grabbed internal keyboard
         self.dry_logged = set()
         self.waiting_logged = False
@@ -251,9 +252,20 @@ class Grabber:
     def active(self):
         return bool(self.fds or self.dry_logged)
 
+    def state(self):
+        """What is really blocked right now: 'locked' only when every internal
+        keyboard/touchpad node found on the last pass is grabbed, 'partial' when
+        some are (e.g. waiting for a held key to be released), else 'unlocked'."""
+        held = set(self.fds) | self.dry_logged
+        if not held:
+            return "unlocked"
+        return "locked" if self.expected and self.expected <= held else "partial"
+
     def grab(self):
         """Grab any target not yet grabbed. Safe to call repeatedly."""
-        for path, (desc, is_kbd) in find_targets(self.kbd_phys, self.tp_phys).items():
+        targets = find_targets(self.kbd_phys, self.tp_phys)
+        self.expected = set(targets)
+        for path, (desc, is_kbd) in targets.items():
             if path in self.fds or path in self.dry_logged:
                 continue
             if self.dry_run:
@@ -298,6 +310,7 @@ class Grabber:
                 pass
             log(f"released {path} {desc}")
         self.fds.clear()
+        self.expected.clear()
         self.kbd_fd = None
         if self.dry_logged:
             log("[dry-run] would release all")
@@ -305,20 +318,20 @@ class Grabber:
         self.waiting_logged = False
         self.escape.reset()
 
-    def drain(self, timeout):
-        """Read and discard events from grabbed devices for up to `timeout` s.
+    def drain(self, timeout, wake=()):
+        """Read and discard events from grabbed devices for up to `timeout` s,
+        returning early when any fd in `wake` (the control socket) is readable.
         Returns an escape reason string if an escape hatch was used."""
-        if not self.fds:
-            time.sleep(timeout)
-            return None
         fd_to_path = {fd: p for p, (fd, _) in self.fds.items()}
         try:
-            ready, _, _ = select.select(list(fd_to_path), [], [], timeout)
+            ready, _, _ = select.select(list(fd_to_path) + list(wake), [], [], timeout)
         except (OSError, ValueError):
             return None
         reason = None
         for fd in ready:
-            path = fd_to_path[fd]
+            path = fd_to_path.get(fd)
+            if path is None:
+                continue              # a wake fd: the main loop handles it
             try:
                 data = os.read(fd, INPUT_EVENT.size * 64)
             except BlockingIOError:
@@ -470,6 +483,9 @@ class ControlServer:
         conn.close()                 # slow or gone: drop, never block the guard
         return False
 
+    def fds(self):
+        return (self.sock.fileno(),) if self.sock else ()
+
     def broadcast(self, state):
         if self.watchers:
             data = protocol.encode(state)
@@ -558,7 +574,8 @@ def run(argv=None):
         return {
             "posture": "tablet" if posture else "laptop",
             "mode": modes.mode,
-            "input": "locked" if g.active else "unlocked",
+            "input": g.state(),
+            "target": "locked" if posture and not override else "unlocked",
             "override": override,
             "unlocked_by": unlocked_by if override else None,
             "angle": last_angle,
@@ -585,7 +602,8 @@ def run(argv=None):
             if override:
                 log("lock requested by client")
             override = False
-            return "ok"
+            g.grab()                  # apply now, so the reply reflects reality
+            return "ok" if g.state() == "locked" else f"ok: {g.state()}"
         if cmd == "status":
             return json.dumps(status())
         return "error: commands are status, lock, unlock, watch"
@@ -670,7 +688,7 @@ def run(argv=None):
                 ctl.broadcast(st)          # push every real change immediately
                 last_public = public
 
-            reason = g.drain(poll)
+            reason = g.drain(poll, ctl.fds())
             if reason:
                 release_by(reason)
     finally:

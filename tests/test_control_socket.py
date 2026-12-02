@@ -2,6 +2,7 @@
 with a simulated hinge angle and drives it through the control socket."""
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -33,14 +34,14 @@ def wait_for(pred, timeout=3.0):
 
 
 class ControlSocket(unittest.TestCase):
-    def run_guard(self, angle, kb=None):
+    def run_guard(self, angle, kb=None, poll_ms=50):
         d = tempfile.mkdtemp()
         env = dict(os.environ, RUNTIME_DIRECTORY=d)
         extra = ["--simulate-keyboard-angle", str(kb)] if kb is not None else []
         p = subprocess.Popen([sys.executable, "-I", FLIPKIT, "guard", "--dry-run",
-                              "--simulate-angle", str(angle), "--poll-ms", "50", *extra],
+                              "--simulate-angle", str(angle), "--poll-ms", str(poll_ms), *extra],
                              env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        self.run_dir = d
+        self.run_dir, self.guard_pid = d, p.pid
         self.addCleanup(lambda: (p.terminate(), p.wait(5)))
         state = os.path.join(d, "state")
         ctl = os.path.join(d, "control")
@@ -77,6 +78,53 @@ class ControlSocket(unittest.TestCase):
         st = self.read(state)
         self.assertEqual((st["input"], st.get("stopped")), ("unlocked", True))
         self.assertFalse(os.path.exists(ctl))
+
+
+class Accuracy(unittest.TestCase):
+    """What the guard reports must be what is in effect, right when it replies."""
+    run_guard = ControlSocket.run_guard
+
+    def test_commands_apply_before_reply(self):
+        # Slow poll: a command must wake the loop and take effect before the reply.
+        state, ctl = self.run_guard(360, poll_ms=3000)
+        self.assertTrue(wait_for(lambda: json.loads(send(ctl, "status"))["input"] == "locked", 5))
+        for cmd, want in (("unlock gui", "unlocked"), ("lock gui", "locked"),
+                          ("unlock gui", "unlocked"), ("lock gui", "locked")):
+            t0 = time.monotonic()
+            self.assertEqual(send(ctl, cmd), "ok")
+            st = json.loads(send(ctl, "status"))
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertEqual((st["input"], st["target"]), (want, want), cmd)
+
+    def test_state_file_freshness(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(FLIPKIT), ".."))
+        from flipkit import protocol
+        state, ctl = self.run_guard(360)
+        c = protocol.Client(self.run_dir)
+        self.assertTrue(wait_for(lambda: (c.read_state_file() or {}).get("input") == "locked"))
+        os.kill(self.guard_pid, signal.SIGSTOP)  # a hung guard: file goes stale
+        time.sleep(0.1)
+        old = time.time() - 10
+        os.utime(state, (old, old))
+        self.assertIsNone(c.read_state_file())
+        os.kill(self.guard_pid, signal.SIGCONT)
+        self.doCleanups()                      # final "stopped" state is always valid
+        self.assertEqual(c.read_state_file()["stopped"], True)
+
+
+class GrabberState(unittest.TestCase):
+    def test_partial_and_full(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(FLIPKIT), ".."))
+        from flipkit.guard import Grabber
+        g = Grabber("x", "y", dry_run=True)
+        self.assertEqual(g.state(), "unlocked")
+        g.expected = {"/dev/input/event3", "/dev/input/event8"}
+        g.dry_logged = {"/dev/input/event8"}          # keyboard still waiting
+        self.assertEqual(g.state(), "partial")
+        g.dry_logged.add("/dev/input/event3")
+        self.assertEqual(g.state(), "locked")
+        g.release()
+        self.assertEqual(g.state(), "unlocked")
 
 
 class Watch(unittest.TestCase):
