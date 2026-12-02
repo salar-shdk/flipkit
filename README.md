@@ -9,15 +9,19 @@ Linux doesn't. flipkit adds that:
 - **The keyboard and touchpad turn off while the laptop is folded**, so the
   keys under your hands don't type or click. They come back when you unfold.
 - **A floating touch bubble** appears while folded. Tap it for a menu:
-  on-screen keyboard, keyboard lock status, auto-rotate, desktops, switching
-  windows, an app launcher, brightness and volume.
+  clock and battery, Wi-Fi and Bluetooth, on-screen keyboard, keyboard lock
+  status, auto-rotate, desktops, switching, minimizing and closing windows,
+  an app launcher, brightness and volume.
 - **A built-in on-screen keyboard** that follows your keyboard layouts.
 - **Auto-rotation**: the screen, touchscreen and stylus turn with the device.
+- **Touch gestures**: long-press for right-click, two-finger scrolling,
+  four-finger swipes to change desktops, and double-tap that works as a
+  double-click (to open folders in Thunar, for example).
 
 It was built for the **ASUS Vivobook 14 Flip TP3407SA** (Arch Linux, X11,
 Openbox). Other convertibles can be added (see the end of this file).
 
-![The bubble and its menu: keys locked (left), unlocked (right)](docs/bubble.png)
+![The bubble and its menu](docs/bubble.png)
 
 ## Install
 
@@ -50,12 +54,16 @@ and tap it again or press ✕ to close.
 
 | Control | What it does |
 |---|---|
-| **Apps** | open the app launcher: a scrollable grid of your installed apps (the same ones as in your app menu). Drag to scroll and tap an app to start it. Tap ✕ or the bubble to close it. |
+| **clock** | time, date, and battery charge with the time left (or time to full) |
+| **Wi-Fi** | shows the connected network. Tap to turn Wi-Fi off or on. |
+| **Bluetooth** | shows the connected device. Tap to turn Bluetooth off or on. |
+| **Apps** | open the app launcher: your favorites in a row at the top, and all your installed apps below. Drag to scroll and tap an app to start it. Long-press an app (or right-click it) to add it to favorites or remove it; the ★ button switches to a mode where each tap does that. Tap ✕ or the bubble to close it. |
 | **Keyboard** | show or hide the on-screen keyboard |
 | **Keys locked / unlocked** | status only (not a button): whether the internal keyboard and touchpad are locked. If they were unlocked (from the command line or a shortcut), the tile and the bubble's ring turn orange until you next unfold. |
 | **Auto-rotate** | lock the screen in its current orientation, or let it rotate again |
 | **‹ Desktop N of M ›** | previous or next desktop (wraps around) |
-| **‹ window title ›** | switch to the previous or next open window on this desktop, like Alt+Tab |
+| **Current window** | the heading shows which window you're on (*2 of 3*), and the wide button shows its icon and name. Tap it to switch to the next open window on this desktop, like Alt+Tab. |
+| **Minimize / Close** | minimize or close that window. An app with unsaved work still asks first. A quick double tap never closes two windows. |
 | **☀ slider** | screen brightness |
 | **🔊 slider** | volume. Tap the speaker to mute. |
 
@@ -63,6 +71,26 @@ and tap it again or press ✕ to close.
 
 The menu always shows the real state, and updates right away when it
 changes.
+
+### Touch gestures
+
+While the laptop is folded, the touchscreen understands:
+
+| Gesture | Does |
+|---|---|
+| tap, drag | the same as always (the app gets the touch) |
+| double-tap | double-click, e.g. to open a folder in Thunar (see below) |
+| hold one finger still for half a second | right-click there, for context menus |
+| drag two fingers | scroll (up/down and sideways) |
+| swipe four fingers left / right | next / previous desktop |
+
+Touches on flipkit's own windows (the keyboard, menu and launcher) are never
+changed. Start the bubble with `--no-gestures` to turn gestures off.
+
+GTK apps only count two taps as a double-click if they land within 5 px of
+each other, which fingers rarely manage. While folded, the bubble raises Xfce's
+*Double click distance* (`Net/DoubleClickDistance`) to 32 px. It puts your own
+value back when you unfold or quit, and after a crash at the next start.
 
 ### On-screen keyboard
 
@@ -124,7 +152,8 @@ flipkit is one command with two parts:
   while folded (`EVIOCGRAB`). The touchscreen, stylus and power and volume
   buttons are never touched.
 - **`flipkit bubble`** runs in your X session. It shows the bubble, the menu
-  and the on-screen keyboard, and handles rotation.
+  and the on-screen keyboard, and handles rotation, touch gestures and the
+  double-tap distance while folded.
 
 They talk over a Unix socket, `/run/flipkit/control`, which is described in
 `flipkit/protocol.py`. Every change is pushed to the bubble as it happens.
@@ -175,14 +204,17 @@ sudo pacman -S --needed python python-gobject gtk3 libwnck3 iio-sensor-proxy \
 | `python` ≥ 3.8 | everything. The service uses only the standard library. |
 | `systemd` | runs the service. Its logind also sets the brightness without root. |
 | `python-gobject`, `gtk3` | the bubble, menu and on-screen keyboard |
-| `libwnck3` | switching desktops |
+| `libwnck3` | switching desktops and windows, minimizing and closing them |
 | `iio-sensor-proxy` | screen orientation for auto-rotation |
 | `xorg-xrandr`, `xorg-xinput` | rotating the screen, touchscreen and stylus |
 | `wireplumber` (or `libpulse`) | volume control |
-| `libx11`, `libxtst` | typing from the on-screen keyboard (installed with Xorg) |
+| `networkmanager` (`nmcli`) | Wi-Fi status and on/off |
+| `bluez-utils` (`bluetoothctl`) | Bluetooth status and on/off |
+| `libx11`, `libxtst`, `libxi` | typing from the on-screen keyboard, and touch gestures (installed with Xorg) |
 | `picom` (recommended) | transparency and shadows. Without a compositor, these areas are drawn opaque. |
 | `brightnessctl` (optional) | brightness fallback |
-| `xorg-server-xvfb` (optional) | the on-screen keyboard test |
+| `xfconf` (part of Xfce, optional) | finger-friendly double-tap while folded. Without Xfce's settings daemon this is skipped. |
+| `xorg-server-xvfb` (optional) | the on-screen keyboard and app launcher tests |
 
 Also:
 

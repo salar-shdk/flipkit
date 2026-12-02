@@ -1,10 +1,11 @@
 """App list for the launcher: filtering, de-duplication, sorting (fake AppInfos)."""
 import os
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from flipkit.launcher import launch, list_apps  # noqa: E402
+from flipkit.launcher import Favorites, launch, list_apps  # noqa: E402
 
 
 class FakeInfo:
@@ -43,6 +44,21 @@ class Launcher(unittest.TestCase):
         self.assertEqual(launch(ok_app), (True, ""))
         self.assertEqual(ok_app.info.launched, 1)
         self.assertEqual(launch(bad_app), (False, "no such file"))
+
+    def test_favorites(self):
+        path = os.path.join(tempfile.mkdtemp(), "sub", "favorites.json")
+        f = Favorites(path)
+        self.assertEqual(f.ids, [])
+        self.assertTrue(f.toggle("b.desktop"))
+        self.assertTrue(f.toggle("gone.desktop"))
+        self.assertTrue(f.toggle("a.desktop"))
+        self.assertFalse(f.toggle("gone.desktop"))          # removed again
+        self.assertEqual(Favorites(path).ids, ["b.desktop", "a.desktop"])   # saved, in order
+        apps = list_apps([FakeInfo("a.desktop", "A"), FakeInfo("b.desktop", "B")])
+        self.assertEqual([e.id for e in Favorites(path).pick(apps)], ["b.desktop", "a.desktop"])
+        with open(path, "w") as fh:
+            fh.write("not json")
+        self.assertEqual(Favorites(path).ids, [])           # a broken file is not fatal
 
     def test_real_system(self):
         for a in list_apps():                # whatever is installed: must not raise

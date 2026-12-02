@@ -37,6 +37,7 @@ class Battery:
     def __init__(self, root=POWER_SUPPLY):
         self.root = root
         self.dir = self._find()
+        self._rate = None                    # smoothed power draw (instant values jump)
 
     def _find(self):
         try:
@@ -75,7 +76,10 @@ class Battery:
         if now is None:                      # some batteries report charge (µAh) + current (µA)
             now, full, rate = num("charge_now"), num("charge_full"), num("current_now")
         if not now or not rate or rate <= 0:
+            self._rate = None
             return None
+        self._rate = rate if self._rate is None else 0.8 * self._rate + 0.2 * rate
+        rate = self._rate
         if status == "Discharging":
             return round(now / rate * 60)
         if status == "Charging" and full and full > now:

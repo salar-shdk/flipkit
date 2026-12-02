@@ -11,6 +11,10 @@ open a menu:
   * Previous / next window on this desktop, like Alt+Tab (libwnck)
   * Auto-rotate / lock rotation
   * Screen brightness and volume sliders (with mute)
+  * Clock, date, battery; Wi-Fi and Bluetooth on/off (see status.py)
+
+Touch gestures while folded (see gestures.py): long-press = right click,
+two-finger scroll, four-finger swipe left/right = next/previous desktop.
 
 Rotation: in tablet posture the screen (and touchscreen + stylus mapping)
 follows the accelerometer (iio-sensor-proxy), unless locked from the menu.
@@ -27,19 +31,25 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 from . import protocol
 from .controls import Brightness, Volume, volume_icon
+from .gestures import TouchGrabber
 from .keyboard import Keyboard
-from .launcher import launch, list_apps
+from .touchclick import TouchDoubleClick
+from .launcher import Favorites, launch, list_apps
+from .status import (Battery, Bluetooth, Wifi, battery_icon, battery_text, bluetooth_icon,
+                     bluetooth_text, wifi_icon, wifi_text)
 
 import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("Wnck", "3.0")
-from gi.repository import Gdk, Gio, GLib, Gtk, Pango, Wnck  # noqa: E402
+gi.require_version("GdkX11", "3.0")
+from gi.repository import Gdk, GdkX11, Gio, GLib, Gtk, Pango, Wnck  # noqa: E402
 try:
     from gi.repository import GLibUnix  # noqa: E402
 except ImportError:
@@ -104,11 +114,29 @@ CSS = b"""
 .fk-panel button.fk-app:hover { background-color: rgba(255, 255, 255, 0.06); }
 .fk-panel button.fk-app:active { background-color: rgba(255, 255, 255, 0.16); }
 .fk-app label { font-size: 12px; color: #e8e8ec; margin-top: 6px; }
+.fk-app label.fk-star { color: #f6c343; font-size: 15px; margin: 2px 6px; }
+.fk-panel label.fk-section { font-size: 11px; font-weight: bold; color: #9a9ca6; margin-left: 6px; }
+.fk-panel button.fk-close.on { background-color: rgba(246, 195, 67, 0.85); }
+.fk-clock { font-size: 30px; font-weight: bold; color: #ffffff; }
+.fk-date { font-size: 12px; color: #9a9ca6; }
+.fk-batt { font-size: 12px; color: #c9cbd3; }
+.fk-chip { min-height: 56px; padding: 0 14px; }
+.fk-chip .fk-chip-title { font-size: 13px; font-weight: bold; }
+.fk-chip .fk-chip-sub { font-size: 11px; color: #b9bbc4; }
+.fk-chip.on { background-color: rgba(98, 160, 234, 0.85); }
+.fk-chip.on:hover { background-color: rgba(98, 160, 234, 0.95); }
+.fk-chip.on .fk-chip-sub { color: #eef3fb; }
 .fk-round { min-width: 56px; min-height: 56px; border-radius: 28px; }
 .fk-close { min-width: 36px; min-height: 36px; border-radius: 18px;
             background-color: transparent; }
 .fk-desk { font-size: 14px; }
 .fk-win-title { font-size: 13px; }
+.fk-winbtn { min-height: 56px; border-radius: 28px; padding: 0 16px; }
+.fk-capbtn { min-width: 64px; min-height: 56px; border-radius: 18px; }
+.fk-capbtn label { font-size: 10px; color: #c9cbd3; }
+.fk-capbtn:disabled label { opacity: 0.35; }
+.fk-panel button:disabled { background-color: rgba(255, 255, 255, 0.03); }
+.fk-panel button:disabled image { opacity: 0.35; }
 .fk-level { min-width: 44px; min-height: 44px; border-radius: 22px; }
 .fk-level.muted { background-color: rgba(230, 140, 50, 0.85); }
 .fk-pct { font-size: 12px; color: #9a9ca6; min-width: 36px; }
@@ -513,10 +541,29 @@ class Windows:
         self.target_time = GLib.get_monotonic_time() / 1e6
         w.activate(timestamp)        # also un-minimizes
 
+    def minimize(self):
+        w = self.shown()
+        if w is not None:
+            self.target = None
+            w.minimize()
+
+    def close(self, timestamp):
+        w = self.shown()
+        if w is not None:
+            self.target = None
+            w.close(timestamp)       # polite: the app may still ask to save
+
     def icon(self):
         """The window's own 16 px icon, or None."""
         w = self.shown()
         return w.get_mini_icon() if w is not None else None
+
+    def heading(self):
+        """'CURRENT WINDOW · 2 of 3' (position in the cycling order)."""
+        wins, w = self.list(), self.shown()
+        if w is None or len(wins) < 2:
+            return "CURRENT WINDOW"
+        return f"CURRENT WINDOW · {wins.index(w) + 1} of {len(wins)}"
 
     def title(self):
         w = self.shown()
@@ -551,6 +598,16 @@ def icon(name, size=26, color="#e8e8ec"):
 
 
 # ---------------------------------------------------------------- windows ---
+
+def uses_24h():
+    """Follow the locale's time format (LC_TIME): 24-hour unless it uses %I / %p."""
+    try:
+        import locale
+        fmt = locale.nl_langinfo(locale.T_FMT)
+        return not ("%I" in fmt or "%l" in fmt or "%r" in fmt or "%p" in fmt)
+    except (ImportError, AttributeError, ValueError):
+        return True
+
 
 def rgba_popup():
     """Undecorated, unmanaged (override-redirect) window with an alpha channel."""
@@ -633,11 +690,24 @@ class Tile(Gtk.Button):
         self.show_all()
 
 
-def round_button(icon_name, cb, css="fk-round", size=26):
+def round_button(icon_name, cb, css="fk-round", size=26, min_gap=0.3):
     b = Gtk.Button()
     b.get_style_context().add_class(css)
     b.add(icon(icon_name, size))
-    b.connect("clicked", tap_guard(cb))
+    b.connect("clicked", tap_guard(cb, min_gap))
+    return b
+
+
+def caption_button(icon_name, caption, cb, min_gap=0.3):
+    """Small square button: icon with a short word under it."""
+    b = Gtk.Button()
+    b.get_style_context().add_class("fk-capbtn")
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+    box.pack_start(icon(icon_name, 18), False, False, 0)
+    lbl = Gtk.Label(label=caption)
+    box.pack_start(lbl, False, False, 0)
+    b.add(box)
+    b.connect("clicked", tap_guard(cb, min_gap))
     return b
 
 
@@ -709,21 +779,27 @@ class LevelRow(Gtk.Box):
 
 
 class AppLauncher:
-    """Full-size popup with a scrollable grid of installed apps. Drag (touch)
-    or wheel to scroll; tap an app to start it. Closes after launching."""
+    """Popup with the user's favorite apps in a fixed row at the top and a
+    scrollable grid of all installed apps below. Tap an app to start it (the
+    launcher then closes). Long-press (or right-click) an app to add it to or
+    remove it from favorites; the ★ button switches to an edit mode where
+    every tap does that."""
 
     CELL_W, CELL_H, ICON = 104, 108, 48
 
     def __init__(self, bubble):
         self.b = bubble
+        self.favs = Favorites()
+        self.apps = list_apps()
+        self.edit = False
         w = self.win = rgba_popup()
         bubble.app.add_window(w)
         sw, sh = bubble._screen_size()
-        cols = max(3, min(6, int((sw * 0.9 - 40) // self.CELL_W)))
+        self.cols = cols = max(3, min(6, int((sw * 0.9 - 40) // self.CELL_W)))
         width = cols * self.CELL_W + 48
-        height = int(min(sh * 0.75, 640))
+        height = int(min(sh * 0.8, 700))
 
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         ctx = root.get_style_context()
         ctx.add_class("fk-panel")
         ctx.add_class("fk-launcher")
@@ -736,32 +812,93 @@ class AppLauncher:
         header.pack_start(title, True, True, 0)
         header.pack_end(round_button("window-close-symbolic", lambda _t: bubble.close_launcher(),
                                      css="fk-close", size=18), False, False, 0)
+        self.edit_btn = round_button("starred-symbolic", lambda _t: self._toggle_edit(),
+                                     css="fk-close", size=18)
+        self.edit_btn.set_tooltip_text("Choose favorites")
+        header.pack_end(self.edit_btn, False, False, 0)
         root.pack_start(header, False, False, 0)
+
+        self.hint = Gtk.Label(xalign=0, wrap=True)
+        self.hint.get_style_context().add_class("fk-status")
+        root.pack_start(self.hint, False, False, 0)
+
+        self.fav_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        fav_title = Gtk.Label(label="FAVORITES", xalign=0)
+        fav_title.get_style_context().add_class("fk-section")
+        self.fav_grid = self._grid()
+        self.fav_box.pack_start(fav_title, False, False, 0)
+        self.fav_box.pack_start(self.fav_grid, False, False, 0)
+        sep = Gtk.Box()
+        sep.get_style_context().add_class("fk-sep")
+        self.fav_box.pack_start(sep, False, False, 4)
+        root.pack_start(self.fav_box, False, False, 0)
+
+        self.scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                           vscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
+        self.scroller.set_kinetic_scrolling(True)     # finger drag scrolls (touchscreens)
+        self.scroller.set_capture_button_press(True)  # a drag on an icon scrolls, not launches
+        self.all_grid = self._grid()
+        self.scroller.add(self.all_grid)
+        root.pack_start(self.scroller, True, True, 0)
 
         self.error = Gtk.Label(xalign=0, wrap=True)
         self.error.get_style_context().add_class("fk-status")
-
-        scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
-                                      vscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
-        scroller.set_kinetic_scrolling(True)          # finger drag scrolls (touchscreens)
-        scroller.set_capture_button_press(True)       # a drag on an icon scrolls, not launches
-        grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
-                           min_children_per_line=cols, max_children_per_line=cols,
-                           row_spacing=4, column_spacing=4, valign=Gtk.Align.START)
-        apps = list_apps()
-        for entry in apps:
-            grid.add(self._item(entry))
-        if not apps:
-            grid.add(Gtk.Label(label="No applications found"))
-        scroller.add(grid)
-        root.pack_start(scroller, True, True, 0)
         root.pack_start(self.error, False, False, 0)
 
         w.set_default_size(width, height)
         w.set_size_request(width, height)
         w.show_all()
         self.error.hide()
+        self._fill()
         w.move(max(0, (sw - width) // 2), max(0, (sh - height) // 2))
+
+    def _grid(self):
+        return Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
+                           min_children_per_line=self.cols, max_children_per_line=self.cols,
+                           row_spacing=4, column_spacing=4, valign=Gtk.Align.START)
+
+    # Widgets are built once and then only shown/hidden. Never destroy a button
+    # while a finger may still be on it: the scrolled window captures touches,
+    # and losing the widget mid-touch leaves it stuck (the list stops scrolling).
+    def _fill(self):
+        self.stars = {}                       # app id -> star badge in the full list
+        self.fav_items = {}                   # app id -> (FlowBoxChild, star) in the favorites row
+        for entry in self.apps:
+            btn, star = self._item(entry)
+            self.stars[entry.id] = star
+            self.all_grid.add(btn)
+        if not self.apps:
+            self.all_grid.add(Gtk.Label(label="No applications found"))
+        self.all_grid.show_all()
+        for entry in self.favs.pick(self.apps):
+            self._add_fav_item(entry)
+        self._sync()
+
+    def _add_fav_item(self, entry):
+        btn, star = self._item(entry)
+        self.fav_grid.add(btn)
+        child = btn.get_parent()              # the FlowBoxChild wrapper
+        child.show_all()
+        self.fav_items[entry.id] = (child, star)
+
+    def _sync(self):
+        """Badges, favorites row visibility, hint and edit button: no rebuilding."""
+        for app_id, star in self.stars.items():
+            star.set_visible(app_id in self.favs)
+        for app_id, (child, star) in self.fav_items.items():
+            child.set_visible(app_id in self.favs)
+            star.set_visible(self.edit)
+        any_fav = any(i in self.favs for i in self.fav_items)
+        self.fav_box.set_visible(any_fav)
+        if self.edit:
+            self.hint.set_text("Tap apps to add or remove favorites. Tap ★ when done.")
+        elif not any_fav:
+            self.hint.set_text("Tip: long-press an app to add it to your favorites.")
+        else:
+            self.hint.set_text("")
+        self.hint.set_visible(bool(self.hint.get_text()))
+        ctx = self.edit_btn.get_style_context()
+        (ctx.add_class if self.edit else ctx.remove_class)("on")
 
     def _item(self, entry):
         b = Gtk.Button()
@@ -780,10 +917,63 @@ class AppLauncher:
                           max_width_chars=11, width_chars=11)
         box.pack_start(img, False, False, 0)
         box.pack_start(label, False, False, 0)
-        b.add(box)
+        over = Gtk.Overlay()
+        over.add(box)
+        star = Gtk.Label(label="★", halign=Gtk.Align.END, valign=Gtk.Align.START)
+        star.get_style_context().add_class("fk-star")
+        star.set_no_show_all(True)            # shown only via _sync()
+        over.add_overlay(star)
+        b.add(over)
         b.set_tooltip_text(entry.name)
-        b.connect("clicked", tap_guard(lambda t: self._launch(entry, t), min_gap=1.0))
-        return b
+
+        # Long-press (touch or mouse) toggles the favorite; the click that ends
+        # the press must then not launch the app.
+        b.fk_long = False
+        lp = Gtk.GestureLongPress(widget=b)
+        lp.set_touch_only(False)
+
+        def on_long(*_):
+            b.fk_long = True
+            self._toggle_fav(entry)
+        lp.connect("pressed", on_long)
+        b.fk_gesture = lp                               # keep a reference...
+        b.connect("destroy", lambda w: setattr(w, "fk_gesture", None))  # ...but free it first
+
+        def on_button(_w, ev):
+            if ev.button == 3:
+                self._toggle_fav(entry)
+                return True
+            return False
+        b.connect("button-press-event", on_button)
+
+        def on_click(t):
+            if b.fk_long:
+                b.fk_long = False
+                return
+            if self.edit:
+                self._toggle_fav(entry)
+            else:
+                self._launch(entry, t)
+        b.connect("clicked", tap_guard(on_click, min_gap=0.6))
+        return b, star
+
+    def _toggle_fav(self, entry):
+        now = self.favs.toggle(entry.id)
+        log(f"favorite {'added' if now else 'removed'}: {entry.id}")
+        if now and entry.id not in self.fav_items:
+            self._add_fav_item(entry)         # new widget: safe, nothing is touching it yet
+        elif now:
+            # Re-added: move it to the end (matches the saved order) by hiding the
+            # old tile and adding a fresh one.
+            old, _star = self.fav_items.pop(entry.id)
+            old.hide()
+            self._add_fav_item(entry)
+        self._sync()
+        return False
+
+    def _toggle_edit(self):
+        self.edit = not self.edit
+        self._sync()
 
     def _launch(self, entry, timestamp):
         ctx = Gdk.Display.get_default().get_app_launch_context()
@@ -798,6 +988,41 @@ class AppLauncher:
 
     def destroy(self):
         self.win.destroy()
+
+
+class Chip(Gtk.Button):
+    """Wide toggle button: icon, a title and a one-line status under it."""
+
+    def __init__(self, title, cb):
+        super().__init__()
+        self.get_style_context().add_class("fk-chip")
+        box = Gtk.Box(spacing=10, halign=Gtk.Align.CENTER)
+        self.icon_slot = Gtk.Box(valign=Gtk.Align.CENTER)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        self.title = Gtk.Label(label=title, xalign=0)
+        self.title.get_style_context().add_class("fk-chip-title")
+        self.sub = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=14)
+        self.sub.get_style_context().add_class("fk-chip-sub")
+        text.pack_start(self.title, False, False, 0)
+        text.pack_start(self.sub, False, False, 0)
+        box.pack_start(self.icon_slot, False, False, 0)
+        box.pack_start(text, False, False, 0)
+        self.add(box)
+        self.connect("clicked", tap_guard(cb, 0.8))
+        self._key = None
+
+    def set(self, icon_name, sub, on):
+        key = (icon_name, sub, on)
+        if key == self._key:
+            return
+        self._key = key
+        for c in self.icon_slot.get_children():
+            self.icon_slot.remove(c)
+        self.icon_slot.add(icon(icon_name, 22))
+        self.sub.set_text(sub)
+        ctx = self.get_style_context()
+        (ctx.add_class if on else ctx.remove_class)("on")
+        self.show_all()
 
 
 class Panel:
@@ -822,6 +1047,28 @@ class Panel:
                                      css="fk-close", size=18), False, False, 0)
         root.pack_start(header, False, False, 0)
 
+        # clock + date (left), battery (right)
+        info = Gtk.Box(spacing=8, margin_start=4, margin_end=4)
+        when = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.clock = Gtk.Label(xalign=0)
+        self.clock.get_style_context().add_class("fk-clock")
+        self.date = Gtk.Label(xalign=0)
+        self.date.get_style_context().add_class("fk-date")
+        when.pack_start(self.clock, False, False, 0)
+        when.pack_start(self.date, False, False, 0)
+        info.pack_start(when, True, True, 0)
+        batt = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        self.batt_icon = Gtk.Box()
+        self.batt_label = Gtk.Label()
+        self.batt_label.get_style_context().add_class("fk-batt")
+        batt.pack_start(self.batt_icon, False, False, 0)
+        batt.pack_start(self.batt_label, False, False, 0)
+        if bubble.battery.available:
+            info.pack_end(batt, False, False, 0)
+        root.pack_start(info, False, False, 0)
+        self._batt_key = None
+        self.h24 = uses_24h()
+
         tiles = Gtk.Box(spacing=8, homogeneous=True)
         self.t_apps = Tile(lambda _t: bubble.open_launcher())
         self.t_apps.set("view-app-grid-symbolic", "Apps")
@@ -831,6 +1078,25 @@ class Panel:
         for t in (self.t_apps, self.t_kbd, self.t_keys, self.t_rot):
             tiles.pack_start(t, True, True, 0)
         root.pack_start(tiles, False, False, 0)
+
+        radios = Gtk.Box(spacing=8, homogeneous=True)
+        self.c_wifi = Chip("Wi-Fi", lambda _t: self._toggle("wifi"))
+        self.c_bt = Chip("Bluetooth", lambda _t: self._toggle("bt"))
+        self.c_wifi.set("network-wireless-symbolic", "…", False)
+        self.c_bt.set("bluetooth-active-symbolic", "…", False)
+        if bubble.wifi.available:
+            radios.pack_start(self.c_wifi, True, True, 0)
+        if bubble.bluetooth.available:
+            radios.pack_start(self.c_bt, True, True, 0)
+        if radios.get_children():
+            root.pack_start(radios, False, False, 0)
+        self.net = {"wifi": None, "bt": None}
+        self.pending = {}                     # kind -> (wanted on/off, deadline)
+        self.failed = {}                      # kind -> (message, show until)
+        self.alive = True
+        self.stop = threading.Event()
+        self.wake = threading.Event()
+        threading.Thread(target=self._net_worker, daemon=True).start()
 
         desk = Gtk.Box(spacing=8)
         desk.pack_start(round_button("go-previous-symbolic",
@@ -842,18 +1108,36 @@ class Panel:
                                    lambda t: self._desk(+1, t)), False, False, 0)
         root.pack_start(desk, False, False, 0)
 
+        # CURRENT WINDOW · 1 of 3
+        # [  icon  title ⟳  ] [–]  [×]    (tap the wide button for the next window)
+        self.win_head = Gtk.Label(xalign=0)
+        self.win_head.get_style_context().add_class("fk-section")
+        root.pack_start(self.win_head, False, False, 0)
         wrow = Gtk.Box(spacing=8)
-        wrow.pack_start(round_button("go-previous-symbolic",
-                                     lambda t: self._win(-1, t)), False, False, 0)
-        mid = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+        self.win_btn = Gtk.Button()
+        self.win_btn.get_style_context().add_class("fk-winbtn")
+        inner = Gtk.Box()
+        group = Gtk.Box(spacing=8)
         self.win_icon = Gtk.Image()
-        self.win_label = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=20)
+        self.win_label = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=13)
         self.win_label.get_style_context().add_class("fk-win-title")
-        mid.pack_start(self.win_icon, False, False, 0)
-        mid.pack_start(self.win_label, False, True, 0)
-        wrow.pack_start(mid, True, True, 0)
-        wrow.pack_end(round_button("go-next-symbolic",
-                                   lambda t: self._win(+1, t)), False, False, 0)
+        group.pack_start(self.win_icon, False, False, 0)
+        group.pack_start(self.win_label, False, False, 0)
+        group.pack_start(icon("media-playlist-repeat-symbolic", 16, "#9a9ca6"), False, False, 0)
+        inner.set_center_widget(group)
+        self.win_btn.add(inner)
+        self.win_btn.set_tooltip_text("Switch to the next window")
+        self.win_btn.connect("clicked", tap_guard(lambda t: self._win(+1, t), 0.4))
+        wrow.pack_start(self.win_btn, True, True, 0)
+        # Longer tap gap: a doubled tap must never close/minimize a second window.
+        self.win_close = caption_button("window-close-symbolic", "Close", self._win_close,
+                                        min_gap=1.0)
+        self.win_min = caption_button("window-minimize-symbolic", "Minimize", self._win_min,
+                                      min_gap=1.0)
+        self.win_close.set_tooltip_text("Close the current window")
+        self.win_min.set_tooltip_text("Minimize the current window")
+        wrow.pack_end(self.win_close, False, False, 0)
+        wrow.pack_end(self.win_min, False, False, 0)
         root.pack_start(wrow, False, False, 0)
 
         sep = Gtk.Box()
@@ -886,7 +1170,89 @@ class Panel:
         self.r_light.last_user_change = self.r_vol.last_user_change = 0
         self._poll_levels()
 
+    # --- clock, battery ---
+    def _tick(self):
+        now = time.localtime()
+        self.clock.set_text(time.strftime("%H:%M" if self.h24 else "%-I:%M %p", now))
+        self.date.set_text(time.strftime("%A, %B %-d", now))
+        info = self.b.battery.get()
+        key = (battery_icon(info), battery_text(info))
+        if key != self._batt_key:
+            self._batt_key = key
+            for c in self.batt_icon.get_children():
+                self.batt_icon.remove(c)
+            self.batt_icon.add(icon(key[0], 18))
+            self.batt_icon.show_all()
+            self.batt_label.set_text(key[1])
+
+    # --- wi-fi, bluetooth (commands run in a worker thread) ---
+    def _net_worker(self):
+        b = self.b
+        while not self.stop.is_set():
+            d = {"wifi": b.wifi.get() if b.wifi.available else None,
+                 "bt": b.bluetooth.get() if b.bluetooth.available else None}
+            GLib.idle_add(self._apply_net, d)
+            self.wake.wait(3)
+            self.wake.clear()
+
+    @staticmethod
+    def _is_on(kind, info):
+        if info is None:
+            return None
+        return info["enabled"] if kind == "wifi" else info["powered"]
+
+    def _apply_net(self, d):
+        if not self.alive:
+            return False
+        now = time.monotonic()
+        for kind, info in d.items():
+            want = self.pending.get(kind)
+            if want and self._is_on(kind, info) != want[0] and now < want[1]:
+                continue                       # still switching: keep "Turning on…"
+            self.pending.pop(kind, None)
+            self.net[kind] = info
+            self._show_net(kind)
+        return False
+
+    def _show_net(self, kind, busy=None):
+        info = self.net[kind]
+        if kind == "wifi":
+            chip, text, ico = self.c_wifi, wifi_text(info), wifi_icon(info)
+        else:
+            chip, text, ico = self.c_bt, bluetooth_text(info), bluetooth_icon(info)
+        on = bool(self._is_on(kind, info))
+        fail = self.failed.get(kind)
+        if fail and time.monotonic() < fail[1]:
+            text = fail[0]
+        if busy is not None:
+            text, on = ("Turning on…" if busy else "Turning off…"), busy
+        chip.set(ico, text, on)
+
+    def _toggle(self, kind):
+        info = self.net[kind]
+        cur = self._is_on(kind, info)
+        if cur is None:
+            return
+        want = not cur
+        self.failed.pop(kind, None)
+        self.pending[kind] = (want, time.monotonic() + 8)
+        self._show_net(kind, busy=want)
+        b = self.b
+        fn = (b.wifi.set_enabled if kind == "wifi" else b.bluetooth.set_powered)
+
+        def work():
+            ok = fn(want)
+            log(f"{kind} {'on' if want else 'off'}: {'ok' if ok else 'failed'}")
+            if not ok:
+                self.pending.pop(kind, None)
+                self.failed[kind] = (f"Couldn't turn {'on' if want else 'off'}",
+                                     time.monotonic() + 4)
+                GLib.timeout_add(4100, lambda: self.alive and self._show_net(kind) and False)
+            self.wake.set()                   # re-read the real state now
+        threading.Thread(target=work, daemon=True).start()
+
     def _poll_levels(self):
+        self._tick()
         b = self.b
         if b.brightness.available:
             self.r_light.update(b.brightness.get(), "display-brightness-symbolic")
@@ -897,6 +1263,14 @@ class Panel:
 
     def _win(self, delta, timestamp):
         self.b.windows.step(delta, timestamp)
+        self.refresh()
+
+    def _win_min(self, _timestamp):
+        self.b.windows.minimize()
+        self.refresh()
+
+    def _win_close(self, timestamp):
+        self.b.windows.close(timestamp)
         self.refresh()
 
     def _desk(self, delta, timestamp):
@@ -955,22 +1329,37 @@ class Panel:
         d = b.desktops
         self.desk_label.set_text(f"Desktop {d.shown() + 1} of {d.count()}")
         self.win_label.set_text(b.windows.title())
+        self.win_head.set_text(b.windows.heading())
         pix = b.windows.icon()
         if pix is not None:
             self.win_icon.set_from_pixbuf(pix)
         else:
             self.win_icon.set_from_icon_name("view-restore-symbolic", Gtk.IconSize.MENU)
+        has = b.windows.shown() is not None
+        self.win_min.set_sensitive(has)
+        self.win_close.set_sensitive(has)
 
     def destroy(self):
+        self.alive = False
+        self.stop.set()
+        self.wake.set()
         GLib.source_remove(self.level_src)
         self.win.destroy()
 
 
 class Bubble:
-    def __init__(self, app, run_dir, rotator, keyboard, show_in_laptop=False):
+    def __init__(self, app, run_dir, rotator, keyboard, show_in_laptop=False, gestures=True):
         self.app, self.rot, self.kbd = app, rotator, keyboard
         self.brightness, self.volume = Brightness(), Volume()
-        keyboard.on_change = lambda _vis: self.menu and self.menu.refresh()
+        self.battery, self.wifi, self.bluetooth = Battery(), Wifi(), Bluetooth()
+        self._ours = ()            # screen rects of our own windows (read by the gesture thread)
+        self.dblclick = TouchDoubleClick()
+        self.dblclick.restore()    # left raised by a crash while folded? put it back
+        self.gestures = TouchGrabber(
+            self._is_ours,
+            on_swipe=lambda d: GLib.idle_add(self._swipe, d),
+            on_error=lambda m: GLib.idle_add(log, f"touch gestures off: {m}")) if gestures else None
+        keyboard.on_change = self._kbd_changed
         self.show_in_laptop = show_in_laptop
         self.posture = None
         self.visible = False
@@ -998,6 +1387,58 @@ class Bubble:
         self.guard = GuardLink(run_dir, self.on_state)
         self.on_state(self.state)
         GLib.timeout_add(500, self._keep_on_top)
+
+    # --- our own windows: touches there bypass the gesture recognizer ---
+    def _update_ours(self):
+        rects = []
+        for w in (self.win if self.visible else None,
+                  self.menu.win if self.menu else None,
+                  self.launcher.win if self.launcher else None):
+            if w is not None and w.get_visible():
+                x, y = w.get_position()           # override-redirect: where we put it
+                ww, wh = w.get_size()
+                rects.append((x, y, ww, wh))
+        if self.kbd.visible():
+            gw = self.kbd.win.get_window()
+            if gw:
+                _ok, x, y = gw.get_origin()
+                rects.append((x, y, gw.get_width(), gw.get_height()))
+        self._ours = tuple(rects)                 # one atomic swap
+        return False
+
+    def _is_ours(self, x, y, margin=4):
+        for rx, ry, rw, rh in self._ours:
+            if rx - margin <= x < rx + rw + margin and ry - margin <= y < ry + rh + margin:
+                return True
+        return False
+
+    def _kbd_changed(self, _visible):
+        self._update_ours()
+        GLib.timeout_add(300, self._update_ours)  # after the WM has placed it
+        if self.menu:
+            self.menu.refresh()
+
+    # --- gestures ---
+    def _swipe(self, delta):
+        gw = self.win.get_window()
+        ts = GdkX11.x11_get_server_time(gw) if gw else 0
+        log(f"four-finger swipe -> desktop {'+1' if delta > 0 else '-1'}")
+        self.desktops.step(delta, ts)
+        if self.menu:
+            self.menu.refresh()
+        return False
+
+    def _set_gestures(self, on):
+        if not self.gestures:
+            return
+        if on and not self.gestures.running:
+            self._update_ours()
+            self.gestures.start()
+            if self.gestures.running:
+                log("touch gestures on (long-press, two-finger scroll, four-finger swipe)")
+        elif not on and self.gestures.running:
+            self.gestures.stop()
+            log("touch gestures off")
 
     # --- position (stored as fractions so it survives rotation) ---
     def _load_pos(self):
@@ -1091,6 +1532,7 @@ class Bubble:
             x, y = w.get_position()
             self.rel = (x / max(1, sw - BUBBLE), y / max(1, sh - BUBBLE))
             self._save_pos()
+            self._update_ours()
         else:
             self.toggle_menu()
         return True
@@ -1103,6 +1545,11 @@ class Bubble:
             self.posture = posture
             log(f"posture: {'folded' if posture else 'laptop'} (mode {st.get('mode')})")
             self.rot.set_enabled(posture)
+            self._set_gestures(posture)
+            if posture:
+                self.dblclick.enable()
+            else:
+                self.dblclick.restore()
             if not posture:
                 self.kbd.hide()
         want = posture or (self.show_in_laptop and st.get("connected", False))
@@ -1115,12 +1562,14 @@ class Bubble:
                 self.close_menu()
                 self.close_launcher()
                 self.win.hide()
+            self._update_ours()
         self.win.queue_draw()
         if self.menu:
             self.menu.refresh()
 
     def _keep_on_top(self):
         """Override-redirect windows aren't stacked by the WM: re-raise them."""
+        self._update_ours()
         if self.visible:
             gw = self.win.get_window()
             if gw:
@@ -1151,17 +1600,20 @@ class Bubble:
         if self.menu:
             self.menu.destroy()
             self.menu = None
+            self._update_ours()
 
     # --- app launcher ---
     def open_launcher(self):
         self.close_launcher()
         self.close_menu()               # one popup at a time; the bubble reopens the menu
         self.launcher = AppLauncher(self)
+        self._update_ours()
 
     def close_launcher(self):
         if self.launcher:
             self.launcher.destroy()
             self.launcher = None
+            self._update_ours()
 
 
     def _place_menu(self):
@@ -1174,16 +1626,18 @@ class Bubble:
         x = bx - mw - 10 if bx + BUBBLE / 2 > sw / 2 else bx + BUBBLE + 10
         y = by + BUBBLE / 2 - mh / 2
         self.menu.win.move(int(max(0, min(x, sw - mw))), int(max(0, min(y, sh - mh))))
+        self._update_ours()
 
 
 class App(Gtk.Application):
-    def __init__(self, run_dir, open_menu=False, show_in_laptop=False):
+    def __init__(self, run_dir, open_menu=False, show_in_laptop=False, gestures=True):
         # --open-menu (debug) runs beside an installed bubble instead of handing off to it
         flags = Gio.ApplicationFlags.NON_UNIQUE if open_menu else Gio.ApplicationFlags.FLAGS_NONE
         super().__init__(application_id=APP_ID, flags=flags)
         self.run_dir = run_dir
         self.open_menu_at_start = open_menu
         self.show_in_laptop = show_in_laptop
+        self.gestures = gestures
         self.bubble = None
 
     def do_startup(self):
@@ -1197,7 +1651,8 @@ class App(Gtk.Application):
         if self.bubble:
             return
         self.hold()                              # keep running while the bubble is hidden
-        self.bubble = Bubble(self, self.run_dir, Rotator(), Keyboard(), self.show_in_laptop)
+        self.bubble = Bubble(self, self.run_dir, Rotator(), Keyboard(), self.show_in_laptop,
+                             self.gestures)
         log(f"flipkit bubble running (guard at {self.run_dir})")
         if self.open_menu_at_start:
             GLib.timeout_add(1500, lambda: (self.bubble.visible and self.bubble.open_menu(), False)[1])
@@ -1209,6 +1664,8 @@ def build_parser():
                     help=f"guard runtime dir (default {protocol.RUN_DIR})")
     ap.add_argument("--show-in-laptop", action="store_true",
                     help="keep the bubble visible in laptop mode too")
+    ap.add_argument("--no-gestures", action="store_true",
+                    help="don't handle touch gestures (long-press right click, scrolling, swipes)")
     ap.add_argument("--replace", action="store_true",
                     help="stop an already running bubble first (e.g. after upgrading)")
     ap.add_argument("--open-menu", action="store_true", help=argparse.SUPPRESS)  # debug/screenshots
@@ -1256,12 +1713,16 @@ def run(argv=None):
     a = build_parser().parse_args(argv)
     if a.replace:
         stop_other_bubbles()
-    app = App(a.run_dir, a.open_menu, a.show_in_laptop)
+    app = App(a.run_dir, a.open_menu, a.show_in_laptop, not a.no_gestures)
     GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 15, app.quit)   # SIGTERM
     GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 2, app.quit)    # SIGINT
     try:
         return app.run([sys.argv[0]])
     finally:
+        if app.bubble and app.bubble.gestures:
+            app.bubble.gestures.stop()
+        if app.bubble:
+            app.bubble.dblclick.restore()
         # Never leave the screen rotated if we exit.
         if app.bubble and app.bubble.rot.current != "normal":
             app.bubble.rot.apply("normal")

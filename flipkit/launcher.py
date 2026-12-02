@@ -6,10 +6,63 @@ sorts them by name. Launching goes through Gio, so Exec field codes,
 Terminal=true, DBusActivatable and startup notification are handled for us.
 """
 
+import json
+import os
+
 import gi
 
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio  # noqa: E402
+
+
+FAVORITES = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+                         "flipkit", "favorites.json")
+
+
+class Favorites:
+    """Ordered list of favorite desktop-file ids, saved as JSON."""
+
+    def __init__(self, path=FAVORITES):
+        self.path = path
+        self.ids = self._load()
+
+    def _load(self):
+        try:
+            with open(self.path) as f:
+                data = json.load(f)
+            return [i for i in data if isinstance(i, str)] if isinstance(data, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def save(self):
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.ids, f, indent=1)
+            os.replace(tmp, self.path)
+            return True
+        except OSError:
+            return False
+
+    def __contains__(self, app_id):
+        return app_id in self.ids
+
+    def toggle(self, app_id):
+        """Add (at the end) or remove; returns True if it is now a favorite."""
+        if app_id in self.ids:
+            self.ids.remove(app_id)
+            now = False
+        else:
+            self.ids.append(app_id)
+            now = True
+        self.save()
+        return now
+
+    def pick(self, apps):
+        """The favorite entries among `apps`, in favorite order (uninstalled ones skipped)."""
+        by_id = {a.id: a for a in apps}
+        return [by_id[i] for i in self.ids if i in by_id]
 
 
 class AppEntry:
