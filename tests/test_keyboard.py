@@ -16,7 +16,8 @@ import json, sys
 sys.path.insert(0, sys.argv[1])
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
 from flipkit.keyboard import Keyboard
 
 win = Gtk.Window(); entry = Gtk.Entry(); win.add(entry); win.move(100, 100); win.show_all()
@@ -45,6 +46,13 @@ click(kind="lang")                        # one layout on Xvfb: must be a harmle
 check("group", lambda: kb.x.group())
 click("shift", "mod"); click("shift", "mod")   # locked shift
 click(35); click(23)
+pressed = []
+entry.connect("key-press-event", lambda _w, e: pressed.append(Gdk.keyval_name(e.keyval)))
+click(99)                                 # PrtSc on the top row
+check("prtsc_sent_print", lambda: "Print" in pressed)
+for code in (103, 105, 108, 106):         # half-height arrows: Up, Left, Down, Right
+    click(code)
+check("arrows", lambda: [k for k in pressed if k in ("Up", "Left", "Down", "Right")])
 check("focus_kept", lambda: entry.has_focus() and win.is_active() or entry.has_focus())
 check("strut_height_ok", lambda: kb.geom[3] > 200)
 check("text", lambda: entry.get_text())
@@ -87,6 +95,8 @@ class KeyboardE2E(unittest.TestCase):
         self.assertEqual(res["group"], 0)
         self.assertTrue(res["strut_height_ok"])
         self.assertEqual(res["text"], "hiHI")
+        self.assertTrue(res["prtsc_sent_print"])
+        self.assertEqual(res["arrows"], ["Up", "Left", "Down", "Right"])
 
 
 if __name__ == "__main__":

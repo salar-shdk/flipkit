@@ -106,7 +106,8 @@ value back when you unfold or quit, and after a crash at the next start.
 - **Shift, Ctrl, Alt and Super** are sticky: tap once to apply to the next
   key, twice to lock, and once more to release.
 - Holding a key repeats it. You can type with several fingers at once.
-- The top row has Esc, F1–F12, Home/End/PgUp/PgDn/Del, and **⌄** to hide the
+- The top row has Esc, F1–F12, Home/End/PgUp/PgDn/Del, **PrtSc** (takes a
+  screenshot with your desktop's screenshot tool), and **⌄** to hide the
   keyboard.
 
 ### Getting the keyboard back

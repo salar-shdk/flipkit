@@ -42,6 +42,11 @@ def _m(name, w):
     return ("mod", name, w, MOD_LABELS[name], False)
 
 
+def _col(w, top, bottom):
+    """Two half-height keys stacked in one column (None leaves a half empty)."""
+    return ("col", None, w, (top, bottom), False)
+
+
 MOD_CODES = {"shift": 42, "ctrl": 29, "alt": 56, "super": 125}   # evdev
 MOD_LABELS = {"shift": "@shift", "ctrl": "Ctrl", "alt": "Alt", "super": "Super"}
 NO_REPEAT = {1, 15, 28, 58}                                        # Esc Tab Enter Caps
@@ -52,16 +57,21 @@ TOOLBAR = ([_k(1, 1.25, "Esc", False)]
            + [("gap", None, 0.5, None, False),
               _k(102, 1.1, "Home"), _k(107, 1.1, "End"),
               _k(104, 1.1, "PgUp"), _k(109, 1.1, "PgDn"), _k(111, 1.1, "Del"),
+              _k(99, 1.25, "PrtSc", False),
               ("gap", None, 0.5, None, False),
               ("hide", None, 1.6, "@hide", False)])
+
+TOOL_IDS = {id(s) for s in TOOLBAR}
 
 ROWS = [
     [_k(41)] + [_k(c) for c in range(2, 14)] + [_k(14, 2, "@backspace")],
     [_k(15, 1.5, "@tab", False)] + [_k(c) for c in range(16, 28)] + [_k(43, 1.5)],
     [_k(58, 1.75, "@caps", False)] + [_k(c) for c in range(30, 41)] + [_k(28, 2.25, "@enter", False)],
     [_m("shift", 2.25)] + [_k(c) for c in range(44, 54)] + [_m("shift", 2.75)],
-    [_m("ctrl", 1.5), _m("super", 1.25), _m("alt", 1.25), ("lang", None, 1.25, None, False),
-     _k(57, 5.75, ""), _k(105, 1, "@left"), _k(103, 1, "@up"), _k(108, 1, "@down"), _k(106, 1, "@right")],
+    # Arrows as on a laptop: half-height keys, Up stacked over Down between Left and Right.
+    [_m("ctrl", 1.5), _m("super", 1.25), ("lang", None, 1.25, None, False), _m("alt", 1.25),
+     _k(57, 6.75, ""), _col(1, None, _k(105, 1, "@left")), _col(1, _k(103, 1, "@up"), _k(108, 1, "@down")),
+     _col(1, None, _k(106, 1, "@right"))],
 ]
 
 LAYOUT_SHORT = {"us": "EN", "gb": "EN", "ir": "FA", "ara": "AR", "de": "DE", "fr": "FR"}
@@ -222,7 +232,12 @@ class Keyboard:
             x = cx + pad
             for spec in row:
                 w = spec[2] * scale * unit
-                if spec[0] != "gap":
+                if spec[0] == "col":
+                    hh = (h - gap / 2) / 2
+                    for i, sub in enumerate(spec[3]):
+                        if sub is not None:
+                            self.rects.append((x + gap / 2, y + i * (hh + gap / 2), w - gap, hh, sub))
+                elif spec[0] != "gap":
                     self.rects.append((x + gap / 2, y, w - gap, h, spec))
                 x += w
             y += h + gap
@@ -571,7 +586,8 @@ class Keyboard:
         caps = self.keymap.get_caps_lock_state()
         for x, y, w, h, spec in self.rects:
             kind, value, _width, fixed, _rep = spec
-            tool = h < m["key_h"] * 0.8
+            tool = id(spec) in TOOL_IDS
+            half = not tool and h < m["key_h"] * 0.8
             pressed = id(spec) in active
             lit = 0
             if kind == "mod":
@@ -613,7 +629,7 @@ class Keyboard:
                            mid_x - s_ * 0.3, y, s_ * 2.6, h, h * 0.27, fg, weight="SemiBold")
             elif fixed and fixed.startswith("@"):
                 name = fixed[1:]
-                size = h * (0.42 if name in ("shift", "caps") else 0.5 if tool else 0.36)
+                size = h * (0.42 if name in ("shift", "caps") else 0.5 if tool else 0.6 if half else 0.36)
                 self._icon(cr, name, mid_x, mid_y, size, fg, filled=lit == 2)
             else:
                 self._text(cr, fixed, x, y, w, h, h * (0.34 if tool else 0.25), fg,

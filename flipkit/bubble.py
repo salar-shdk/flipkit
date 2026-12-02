@@ -359,7 +359,10 @@ class Rotator:
         self.pending = None
         self.pending_src = 0
         self.proxy = None
-        self.claimed = False
+        self.claimed = False      # the sensor service confirmed our claim
+        self.claiming = False     # a claim request is in flight
+        self.poll_src = 0
+        self.last_seen = None     # last orientation reported by the sensor (for the log)
         self.output = internal_output()
         self.devices = None       # resolved lazily (xinput ids)
         try:
@@ -379,9 +382,41 @@ class Rotator:
         o = v.unpack() if v is not None else None
         return o if o in ROTATIONS else None
 
+    def _seen(self, o):
+        if o != self.last_seen:
+            self.last_seen = o
+            log(f"sensor orientation: {o}")
+        self._consider(o if o in ROTATIONS else None)
+
     def _on_props(self, _proxy, changed, _invalidated):
         if "AccelerometerOrientation" in changed.keys():
-            self._consider(self._sensor_orientation())
+            self._seen(self._sensor_orientation())
+
+    def _poll(self):
+        """Fallback while enabled: ask the sensor service directly every second,
+        so a missed change signal can't leave the screen unrotated."""
+        if not self.enabled or not self.proxy:
+            self.poll_src = 0
+            return False
+        if self.claimed:
+            self._ask()
+        return True
+
+    def _ask(self):
+        """Fresh orientation from the service (the cached property can be stale
+        right after a claim, and is meaningless before one)."""
+
+        def done(proxy, res):
+            try:
+                v = proxy.call_finish(res).unpack()[0]
+            except GLib.Error:
+                return
+            if self.enabled and self.claimed and (v != self.current or self.pending_src):
+                self._seen(v)
+        self.proxy.call("org.freedesktop.DBus.Properties.Get",
+                        GLib.Variant("(ss)", ("net.hadess.SensorProxy",
+                                              "AccelerometerOrientation")),
+                        Gio.DBusCallFlags.NONE, 2000, None, done)
 
     def _consider(self, orientation):
         """Debounce: apply only if the orientation is still the same 400 ms later."""
@@ -399,14 +434,44 @@ class Rotator:
         return False
 
     def _claim(self, on):
-        if not self.proxy or on == self.claimed:
+        """Asynchronous: the sensor hub can take seconds to power up the
+        accelerometer, and the UI must not freeze meanwhile."""
+        if not self.proxy:
             return
-        try:
-            self.proxy.call_sync("ClaimAccelerometer" if on else "ReleaseAccelerometer",
-                                 None, Gio.DBusCallFlags.NONE, 2000, None)
-            self.claimed = on
-        except GLib.Error as e:
-            log(f"accelerometer {'claim' if on else 'release'} failed: {e.message}")
+        if on:
+            if self.claimed or self.claiming:
+                return
+            self.claiming = True
+
+            def done(proxy, res):
+                self.claiming = False
+                try:
+                    proxy.call_finish(res)
+                except GLib.Error as e:
+                    log(f"accelerometer claim failed: {e.message}")
+                    if self.enabled:       # try again shortly
+                        GLib.timeout_add(2000, lambda: (self._claim(self.enabled), False)[1])
+                    return
+                self.claimed = True
+                if not self.enabled:       # unfolded while the claim was in flight
+                    self._claim(False)
+                    return
+                log("accelerometer claimed")
+                self._ask()
+            self.proxy.call("ClaimAccelerometer", None, Gio.DBusCallFlags.NONE, 15000,
+                            None, done)
+        else:
+            if not self.claimed:
+                return                     # an in-flight claim releases itself (above)
+            self.claimed = False
+
+            def released(proxy, res):
+                try:
+                    proxy.call_finish(res)
+                except GLib.Error as e:
+                    log(f"accelerometer release failed: {e.message}")
+            self.proxy.call("ReleaseAccelerometer", None, Gio.DBusCallFlags.NONE, 5000,
+                            None, released)
 
     def set_enabled(self, on):
         if on == self.enabled:
@@ -414,16 +479,22 @@ class Rotator:
         self.enabled = on
         if on:
             self.locked = False                   # rotation unlocked on every fold
+            self.last_seen = None
             self._claim(True)
-            self._consider(self._sensor_orientation())
+            if not self.poll_src:
+                self.poll_src = GLib.timeout_add(1000, self._poll)
         else:
             self._claim(False)
+            if self.pending_src:
+                GLib.source_remove(self.pending_src)
+                self.pending_src = 0
+            self.pending = None
             self.apply("normal")
 
     def set_locked(self, locked):
         self.locked = locked
-        if not locked:
-            self._consider(self._sensor_orientation())
+        if not locked and self.claimed:
+            self._ask()
 
     def apply(self, orientation):
         if orientation == self.current:
