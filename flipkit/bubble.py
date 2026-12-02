@@ -5,6 +5,7 @@ tablet posture (pushed live by the flipkit guard). Drag it anywhere; tap it to
 open a menu:
 
   * Show / hide the on-screen keyboard (flipkit's own, see keyboard.py)
+  * App launcher: a scrollable grid of installed apps (see launcher.py)
   * Whether the internal keyboard and touchpad are locked (status only)
   * Previous / next desktop (EWMH via libwnck)
   * Previous / next window on this desktop, like Alt+Tab (libwnck)
@@ -31,6 +32,7 @@ import time
 from . import protocol
 from .controls import Brightness, Volume, volume_icon
 from .keyboard import Keyboard
+from .launcher import launch, list_apps
 
 import gi
 
@@ -86,7 +88,7 @@ CSS = b"""
 }
 .fk-panel button:hover { background-color: rgba(255, 255, 255, 0.12); }
 .fk-panel button:active { background-color: rgba(255, 255, 255, 0.20); }
-.fk-tile { min-width: 92px; min-height: 84px; }
+.fk-tile { min-width: 84px; min-height: 84px; }
 .fk-tile label { font-size: 12px; margin-top: 6px; color: #e8e8ec; }
 .fk-tile.on label, .fk-tile.warn label { color: #ffffff; font-weight: bold; }
 .fk-tile.on { background-color: rgba(98, 160, 234, 0.85); }
@@ -96,6 +98,12 @@ CSS = b"""
 .fk-tile.fk-static:hover, .fk-tile.fk-static:active { background-color: rgba(255, 255, 255, 0.07); }
 .fk-tile.fk-static.on:hover, .fk-tile.fk-static.on:active { background-color: rgba(98, 160, 234, 0.85); }
 .fk-tile.fk-static.warn:hover, .fk-tile.fk-static.warn:active { background-color: rgba(230, 140, 50, 0.85); }
+.fk-launcher { padding: 14px 10px 10px 14px; }
+.fk-launcher scrollbar slider { background-color: rgba(255, 255, 255, 0.25); min-width: 4px; }
+.fk-panel button.fk-app { background-color: transparent; border-radius: 14px; padding: 8px 4px; }
+.fk-panel button.fk-app:hover { background-color: rgba(255, 255, 255, 0.06); }
+.fk-panel button.fk-app:active { background-color: rgba(255, 255, 255, 0.16); }
+.fk-app label { font-size: 12px; color: #e8e8ec; margin-top: 6px; }
 .fk-round { min-width: 56px; min-height: 56px; border-radius: 28px; }
 .fk-close { min-width: 36px; min-height: 36px; border-radius: 18px;
             background-color: transparent; }
@@ -700,6 +708,98 @@ class LevelRow(Gtk.Box):
             self.icon_btn.show_all()
 
 
+class AppLauncher:
+    """Full-size popup with a scrollable grid of installed apps. Drag (touch)
+    or wheel to scroll; tap an app to start it. Closes after launching."""
+
+    CELL_W, CELL_H, ICON = 104, 108, 48
+
+    def __init__(self, bubble):
+        self.b = bubble
+        w = self.win = rgba_popup()
+        bubble.app.add_window(w)
+        sw, sh = bubble._screen_size()
+        cols = max(3, min(6, int((sw * 0.9 - 40) // self.CELL_W)))
+        width = cols * self.CELL_W + 48
+        height = int(min(sh * 0.75, 640))
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        ctx = root.get_style_context()
+        ctx.add_class("fk-panel")
+        ctx.add_class("fk-launcher")
+        w.add(root)
+
+        header = Gtk.Box(spacing=6)
+        header.pack_start(icon("view-app-grid-symbolic", 16, "#9a9ca6"), False, False, 0)
+        title = Gtk.Label(label="Apps", xalign=0)
+        title.get_style_context().add_class("fk-title")
+        header.pack_start(title, True, True, 0)
+        header.pack_end(round_button("window-close-symbolic", lambda _t: bubble.close_launcher(),
+                                     css="fk-close", size=18), False, False, 0)
+        root.pack_start(header, False, False, 0)
+
+        self.error = Gtk.Label(xalign=0, wrap=True)
+        self.error.get_style_context().add_class("fk-status")
+
+        scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                      vscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
+        scroller.set_kinetic_scrolling(True)          # finger drag scrolls (touchscreens)
+        scroller.set_capture_button_press(True)       # a drag on an icon scrolls, not launches
+        grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
+                           min_children_per_line=cols, max_children_per_line=cols,
+                           row_spacing=4, column_spacing=4, valign=Gtk.Align.START)
+        apps = list_apps()
+        for entry in apps:
+            grid.add(self._item(entry))
+        if not apps:
+            grid.add(Gtk.Label(label="No applications found"))
+        scroller.add(grid)
+        root.pack_start(scroller, True, True, 0)
+        root.pack_start(self.error, False, False, 0)
+
+        w.set_default_size(width, height)
+        w.set_size_request(width, height)
+        w.show_all()
+        self.error.hide()
+        w.move(max(0, (sw - width) // 2), max(0, (sh - height) // 2))
+
+    def _item(self, entry):
+        b = Gtk.Button()
+        b.get_style_context().add_class("fk-app")
+        b.set_size_request(self.CELL_W - 8, self.CELL_H)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.START)
+        img = Gtk.Image()
+        if entry.icon is not None:
+            img.set_from_gicon(entry.icon, Gtk.IconSize.DIALOG)
+        else:
+            img.set_from_icon_name("application-x-executable", Gtk.IconSize.DIALOG)
+        img.set_pixel_size(self.ICON)
+        label = Gtk.Label(label=entry.name, justify=Gtk.Justification.CENTER,
+                          wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                          ellipsize=Pango.EllipsizeMode.END, lines=2,
+                          max_width_chars=11, width_chars=11)
+        box.pack_start(img, False, False, 0)
+        box.pack_start(label, False, False, 0)
+        b.add(box)
+        b.set_tooltip_text(entry.name)
+        b.connect("clicked", tap_guard(lambda t: self._launch(entry, t), min_gap=1.0))
+        return b
+
+    def _launch(self, entry, timestamp):
+        ctx = Gdk.Display.get_default().get_app_launch_context()
+        ctx.set_timestamp(timestamp)
+        ok, msg = launch(entry, ctx)
+        log(f"launch {entry.id}: {'ok' if ok else msg}")
+        if ok:
+            self.b.close_launcher()
+        else:
+            self.error.set_text(f"Couldn't start {entry.name}: {msg}")
+            self.error.show()
+
+    def destroy(self):
+        self.win.destroy()
+
+
 class Panel:
     """The menu that opens from the bubble. Built once per opening, updated in place."""
 
@@ -723,10 +823,12 @@ class Panel:
         root.pack_start(header, False, False, 0)
 
         tiles = Gtk.Box(spacing=8, homogeneous=True)
+        self.t_apps = Tile(lambda _t: bubble.open_launcher())
+        self.t_apps.set("view-app-grid-symbolic", "Apps")
         self.t_kbd = Tile(lambda _t: self._act(bubble.kbd.toggle))
         self.t_keys = Tile(None)      # status only: shows whether the guard has them locked
         self.t_rot = Tile(lambda _t: self._act(lambda: bubble.rot.set_locked(not bubble.rot.locked)))
-        for t in (self.t_kbd, self.t_keys, self.t_rot):
+        for t in (self.t_apps, self.t_kbd, self.t_keys, self.t_rot):
             tiles.pack_start(t, True, True, 0)
         root.pack_start(tiles, False, False, 0)
 
@@ -874,6 +976,7 @@ class Bubble:
         self.visible = False
         self.state = dict(protocol.UNKNOWN_STATE)
         self.menu = None
+        self.launcher = None
         self.press = None          # (x_root, y_root, win_x, win_y) at press
         self.dragging = False
         self.rel = self._load_pos()
@@ -1010,6 +1113,7 @@ class Bubble:
                 self.win.show_all()
             else:
                 self.close_menu()
+                self.close_launcher()
                 self.win.hide()
         self.win.queue_draw()
         if self.menu:
@@ -1021,14 +1125,18 @@ class Bubble:
             gw = self.win.get_window()
             if gw:
                 gw.raise_()
-            if self.menu:
-                mw = self.menu.win.get_window()
-                if mw:
-                    mw.raise_()
+            for pop in (self.menu, self.launcher):
+                if pop:
+                    pw = pop.win.get_window()
+                    if pw:
+                        pw.raise_()
         return True
 
     # --- menu ---
     def toggle_menu(self):
+        if self.launcher:               # tapping the bubble closes the launcher
+            self.close_launcher()
+            return
         if self.menu:
             self.close_menu()
         else:
@@ -1043,6 +1151,17 @@ class Bubble:
         if self.menu:
             self.menu.destroy()
             self.menu = None
+
+    # --- app launcher ---
+    def open_launcher(self):
+        self.close_launcher()
+        self.close_menu()               # one popup at a time; the bubble reopens the menu
+        self.launcher = AppLauncher(self)
+
+    def close_launcher(self):
+        if self.launcher:
+            self.launcher.destroy()
+            self.launcher = None
 
 
     def _place_menu(self):

@@ -10,7 +10,7 @@ Linux doesn't. flipkit adds that:
   keys under your hands don't type or click. They come back when you unfold.
 - **A floating touch bubble** appears while folded. Tap it for a menu:
   on-screen keyboard, keyboard lock status, auto-rotate, desktops, switching
-  windows, brightness and volume.
+  windows, an app launcher, brightness and volume.
 - **A built-in on-screen keyboard** that follows your keyboard layouts.
 - **Auto-rotation**: the screen, touchscreen and stylus turn with the device.
 
@@ -50,6 +50,7 @@ and tap it again or press ✕ to close.
 
 | Control | What it does |
 |---|---|
+| **Apps** | open the app launcher: a scrollable grid of your installed apps (the same ones as in your app menu). Drag to scroll and tap an app to start it. Tap ✕ or the bubble to close it. |
 | **Keyboard** | show or hide the on-screen keyboard |
 | **Keys locked / unlocked** | status only (not a button): whether the internal keyboard and touchpad are locked. If they were unlocked (from the command line or a shortcut), the tile and the bubble's ring turn orange until you next unfold. |
 | **Auto-rotate** | lock the screen in its current orientation, or let it rotate again |
@@ -57,6 +58,8 @@ and tap it again or press ✕ to close.
 | **‹ window title ›** | switch to the previous or next open window on this desktop, like Alt+Tab |
 | **☀ slider** | screen brightness |
 | **🔊 slider** | volume. Tap the speaker to mute. |
+
+![The app launcher](docs/launcher.png)
 
 The menu always shows the real state, and updates right away when it
 changes.
